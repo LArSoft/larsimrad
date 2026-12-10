@@ -245,8 +245,8 @@ defaultqual	e28
 #
 ####################################
 product		version		qual	flags		<table_format=2>
-bxdecay0	v1_1_2		-
-larsim		v11_01_00	-
+bxdecay0	v1_2_2		-
+larsim		v11_01_01	-
 cetmodules	v3_27_04	-	only_for_build
 end_product_list
 ####################################
