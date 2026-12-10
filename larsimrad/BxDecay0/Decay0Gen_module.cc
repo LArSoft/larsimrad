@@ -42,6 +42,7 @@ namespace evgen {
 
     // Declare a Decay0 generator:
     std::vector<std::unique_ptr<bxdecay0::decay0_generator>> m_decay0_generator;
+    std::vector<double> m_activity_scale;
     TH1D* m_timediff_TH1D;
     bool m_single_isotope_mode;
   };
@@ -76,13 +77,22 @@ namespace evgen {
       fhicl::ParameterSet decay_chain = pset.get<fhicl::ParameterSet>("decay_chain");
       int index = 0;
 
-      while (
-        decay_chain.get_if_present<std::string>("isotope_" + std::to_string(index++), isotope)) {
+      while (decay_chain.get_if_present<std::string>("isotope_" + std::to_string(index), isotope)) {
+        double activity_scale =
+          decay_chain.get<double>("activity_scale_" + std::to_string(index), 1.0);
+        if (not std::isfinite(activity_scale) or activity_scale < 0.) {
+          throw cet::exception("Decay0Gen")
+            << "decay_chain.activity_scale_" << index << " must be finite and nonnegative, but is "
+            << activity_scale << ".\n";
+        }
         m_isotope.push_back(isotope);
+        m_activity_scale.push_back(activity_scale);
+        ++index;
       }
     }
     else {
       m_isotope.push_back(isotope);
+      m_activity_scale.push_back(1.0);
     }
 
     m_random_decay0 = std::make_shared<clhep_random>(GetRandomEngine());
@@ -131,8 +141,9 @@ namespace evgen {
     const std::string primary_str("primary");
     int bad_position = 0;
     int tentative_decay = 0;
-    for (auto const& decay0_gen : m_decay0_generator) {
-      int n_decay = GetNDecays();
+    for (std::size_t index = 0; index < m_decay0_generator.size(); ++index) {
+      auto const& decay0_gen = m_decay0_generator[index];
+      int n_decay = GetNDecays(m_activity_scale[index]);
 
       tentative_decay += n_decay;
       for (int iDecay = 0; iDecay < n_decay; ++iDecay) {

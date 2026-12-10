@@ -82,7 +82,7 @@ namespace evgen {
     virtual void endJob_radio() {}
 
   protected:
-    int GetNDecays();
+    int GetNDecays(double activity_scale = 1.0);
     bool GetGoodPositionTime(TLorentzVector& position);
     TLorentzVector dirCalc(double p, double m);
 
@@ -626,13 +626,13 @@ namespace evgen {
 
   //____________________________________________________________________________
   // Generate radioactive decays per isotope per volume according to the FCL parameters
-  inline int BaseRadioGen::GetNDecays()
+  inline int BaseRadioGen::GetNDecays(double activity_scale)
   {
 
-    if (m_rate_mode) { return m_random_poisson.fire(m_rate); }
+    if (m_rate_mode) { return m_random_poisson.fire(activity_scale * m_rate); }
     else {
       double rate = abs(m_Bq * (m_T1 - m_T0) * m_volume_cc / 1.0E9);
-      return m_random_poisson.fire(rate);
+      return m_random_poisson.fire(activity_scale * rate);
     }
   }
 
