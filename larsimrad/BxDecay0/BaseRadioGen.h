@@ -38,8 +38,10 @@
 #include "TF1.h"
 #include "TFile.h"
 #include "TGenPhaseSpace.h"
+#include "TGeoBBox.h"
 #include "TGeoManager.h"
 #include "TGeoMaterial.h"
+#include "TGeoMatrix.h"
 #include "TGeoNode.h"
 #include "TGraph.h"
 #include "TH1D.h"
@@ -53,12 +55,12 @@
 #include "CLHEP/Random/RandPoisson.h"
 
 // C++ includes.
+#include <algorithm>
 #include <cmath>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <regex>
-#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -117,22 +119,34 @@ namespace evgen {
     void CalculateActiveVolumeFromXYZ();
     void SimplePDG(int pdg, int& simple, std::string& name);
     void DeclareOutputHistos();
-    std::set<const TGeoNode*> m_all_nodes;
-    void FillAllNodes(const TGeoNode* curnode);
-    void GetNodeXYZMinMax(const TGeoNode* from,
-                          const TGeoNode* to,
-                          double& x_min,
-                          double& x_max,
-                          double& y_min,
-                          double& y_max,
-                          double& z_min,
-                          double& z_max);
-    bool IsDaughterNode(const TGeoNode* daughter_node, const TGeoNode* mother_node);
-    bool findNode(const TGeoNode* curnode, std::string& tgtnname, const TGeoNode*& targetnode);
-    bool findMotherNode(const TGeoNode* cur_node,
-                        std::string& daughter_name,
-                        const TGeoNode*& mother_node);
-    bool NodeSupported(TGeoNode const* node) const;
+    bool MatchesVolumeAndMaterial(TGeoNode const* node) const;
+
+    // A placement is one instance of a node in the geometry tree, i.e. one path from the world.
+    // A TGeoNode inside a volume that is placed several times is shared by all of its copies,
+    // so decays are sampled per placement, each with its own world transform.
+    struct Placement {
+      const TGeoNode* node;
+      TGeoHMatrix local_to_world;
+      double cumulative_volume;
+      double x_min, x_max, y_min, y_max, z_min, z_max; ///< World coordinates
+    };
+    std::vector<Placement> m_placements{};
+
+    void CollectPlacements(const TGeoNode* mother,
+                           TGeoHMatrix const& mother_matrix,
+                           const TGeoNode* matching_ancestor,
+                           std::map<std::string, size_t>& nested);
+    bool FindPlacementBounds(const TGeoNode* node,
+                             TGeoHMatrix const& matrix,
+                             std::string const& name);
+    static void GetWorldBounds(const TGeoNode* node,
+                               TGeoHMatrix const& matrix,
+                               double& x_min,
+                               double& x_max,
+                               double& y_min,
+                               double& y_max,
+                               double& z_min,
+                               double& z_max);
 
     std::string m_material; ///< regex of materials in which to generate the decays.  Example: "LAr"
     std::string m_volume_rand; ///< The volume in which to generate the decays
@@ -169,7 +183,6 @@ namespace evgen {
     size_t m_max_tries_rate_calculation;
     size_t m_target_n_point_rate_calculation;
 
-    std::map<const TGeoNode*, double> m_good_nodes{};
     std::vector<const TGeoVolume*> m_good_volumes{};
     std::vector<const TGeoMaterial*> m_good_materials{};
 
@@ -189,70 +202,39 @@ namespace evgen {
     TH1D* m_pdg_TH1D{nullptr};
   };
 
-  inline bool BaseRadioGen::NodeSupported(const TGeoNode* node) const
+  inline bool BaseRadioGen::MatchesVolumeAndMaterial(const TGeoNode* node) const
   {
     assert(node != nullptr);
     return cet::search_all(m_good_volumes, node->GetVolume()) and
            cet::search_all(m_good_materials, node->GetMedium()->GetMaterial());
   }
 
-  inline void BaseRadioGen::GetNodeXYZMinMax(const TGeoNode* from,
-                                             const TGeoNode* to,
-                                             double& x_min,
-                                             double& x_max,
-                                             double& y_min,
-                                             double& y_max,
-                                             double& z_min,
-                                             double& z_max)
+  inline void BaseRadioGen::GetWorldBounds(const TGeoNode* node,
+                                           TGeoHMatrix const& matrix,
+                                           double& x_min,
+                                           double& x_max,
+                                           double& y_min,
+                                           double& y_max,
+                                           double& z_min,
+                                           double& z_max)
   {
-    std::vector<const TGeoNode*> mother_nodes;
-    const TGeoNode* current_node = from;
-    std::string daughter_name = from->GetName();
-    int nmax = 20;
-    int iter = 0;
-    while (current_node != to and iter++ < nmax) {
-      const TGeoNode* mother_node = nullptr;
-      daughter_name = current_node->GetName();
-      bool found_mum = findMotherNode(to, daughter_name, mother_node);
-      if (not found_mum) {
-        throw cet::exception("BaseRadioGen")
-          << "Didn't find the mum of the following node: " << daughter_name;
-      }
-      mother_nodes.push_back(mother_node);
-      current_node = mother_node;
-    }
-
-    TGeoVolume* vol = from->GetVolume();
-    TGeoShape* shape = vol->GetShape();
-    TGeoBBox* bbox = (TGeoBBox*)shape;
-
-    double dx = bbox->GetDX();
-    double dy = bbox->GetDY();
-    double dz = bbox->GetDZ();
-
-    double halfs[3] = {dx, dy, dz};
+    // Transform the 8 corners of the shape's bounding box to world coordinates.
+    auto const* bbox = static_cast<const TGeoBBox*>(node->GetVolume()->GetShape());
+    const double* origin = bbox->GetOrigin();
+    double const halfs[3] = {bbox->GetDX(), bbox->GetDY(), bbox->GetDZ()};
     double posmin[3] = {1.0e30, 1.0e30, 1.0e30};
     double posmax[3] = {-1.0e30, -1.0e30, -1.0e30};
 
-    const double* origin = bbox->GetOrigin();
     for (int ix = -1; ix <= 1; ix += 2) {
       for (int iy = -1; iy <= 1; iy += 2) {
         for (int iz = -1; iz <= 1; iz += 2) {
-          double local[3];
-          local[0] = origin[0] + (double)ix * halfs[0];
-          local[1] = origin[1] + (double)iy * halfs[1];
-          local[2] = origin[2] + (double)iz * halfs[2];
+          double const local[3] = {
+            origin[0] + ix * halfs[0], origin[1] + iy * halfs[1], origin[2] + iz * halfs[2]};
           double master[3];
-          from->LocalToMaster(local, master);
-          for (auto const& mum : mother_nodes) {
-            local[0] = master[0];
-            local[1] = master[1];
-            local[2] = master[2];
-            mum->LocalToMaster(local, master);
-          }
+          matrix.LocalToMaster(local, master);
           for (int j = 0; j < 3; ++j) {
-            posmin[j] = TMath::Min(posmin[j], master[j]);
-            posmax[j] = TMath::Max(posmax[j], master[j]);
+            posmin[j] = std::min(posmin[j], master[j]);
+            posmax[j] = std::max(posmax[j], master[j]);
           }
         }
       }
@@ -367,16 +349,15 @@ namespace evgen {
       CalculateActiveVolumeFromXYZ();
     }
     else {
-      const TGeoNode* world = gGeoManager->GetNode(0);
-
       if (pset.get_if_present<std::string>("volume_rand", m_volume_rand)) {
         m_geo_volume_mode = false;
         m_volume_rand_present = true;
 
         /// If we specified volume_rand we will throw with what the coordinates of the volume
-        const TGeoNode* node = nullptr;
-        findNode(world, m_volume_rand, node);
-        GetNodeXYZMinMax(node, world, m_X0, m_X1, m_Y0, m_Y1, m_Z0, m_Z1);
+        const TGeoNode* top = gGeoManager->GetTopNode();
+        if (not FindPlacementBounds(top, TGeoHMatrix{*top->GetMatrix()}, m_volume_rand))
+          throw cet::exception("BaseRadioGen")
+            << "Didn't find the volume_rand " << m_volume_rand << " in the geometry.\n";
 
         CalculateActiveVolumeFromXYZ();
       }
@@ -401,24 +382,90 @@ namespace evgen {
 
   inline void BaseRadioGen::CalculateActiveVolumeFromAllNodes()
   {
-    FillAllNodes(gGeoManager->GetTopNode());
     m_volume_cc = 0;
-
-    for (auto const& node : m_all_nodes) {
-      if (not NodeSupported(node)) continue;
-
-      double capa = node->GetVolume()->GetShape()->Capacity();
-      m_volume_cc += capa;
-      m_good_nodes[node] = m_volume_cc;
-    }
+    const TGeoNode* top = gGeoManager->GetTopNode();
+    TGeoHMatrix const top_matrix{*top->GetMatrix()};
+    std::map<std::string, size_t> nested; // keeps track of nested matches
+    CollectPlacements(top, top_matrix, nullptr, nested);
 
     MF_LOG_INFO("BaseRadioGen")
-      << m_good_nodes.size() << " nodes (i.e. instance of the volumes) satisfy both the regexes.\n";
+      << m_placements.size() << " placements found to satisfy the regexes, with a total volume of "
+      << m_volume_cc << " cm^3.\n";
 
-    if (empty(m_good_nodes))
+    for (auto const& [daughter_specifier, count] : nested)
+      MF_LOG_WARNING("BaseRadioGen")
+        << count << " placements of " << daughter_specifier
+        << " match the volume and material regexes (\"" << m_volume_gen << "\", \"" << m_material
+        << "\"). They are only sampled as part of the outer placement and their volume is not "
+           "counted again. Tighten the regexes if this is not intended.\n";
+
+    if (m_placements.empty())
       throw cet::exception("BaseRadioGen")
         << "Didn't find an instance of material " << m_material << " and the volume "
         << m_volume_gen << " in the geometry.\n";
+  }
+
+  inline void BaseRadioGen::CollectPlacements(const TGeoNode* mother,
+                                              TGeoHMatrix const& mother_matrix,
+                                              const TGeoNode* matching_ancestor,
+                                              std::map<std::string, size_t>& nested)
+  {
+    TObjArray* daughters = mother->GetNodes();
+    if (!daughters) return;
+
+    TIter next(daughters);
+    const TGeoNode* node = nullptr;
+    while ((node = (const TGeoNode*)next())) {
+      TGeoHMatrix matrix{mother_matrix};
+      matrix.Multiply(node->GetMatrix());
+      bool const matches = MatchesVolumeAndMaterial(node);
+      const TGeoNode* daughters_ancestor = matching_ancestor;
+
+      if (matches and matching_ancestor) {
+        // An ancestor of this node is already included in the active volume, do not add it again.
+        ++nested[std::string{"volume "} + node->GetVolume()->GetName() + " inside volume " +
+                 matching_ancestor->GetVolume()->GetName()];
+      }
+      else if (matches) {
+        m_volume_cc += node->GetVolume()->GetShape()->Capacity();
+        Placement placement{node, matrix, m_volume_cc, 0., 0., 0., 0., 0., 0.};
+        GetWorldBounds(node,
+                       matrix,
+                       placement.x_min,
+                       placement.x_max,
+                       placement.y_min,
+                       placement.y_max,
+                       placement.z_min,
+                       placement.z_max);
+        m_placements.push_back(std::move(placement));
+        daughters_ancestor = node;
+      }
+
+      CollectPlacements(node, matrix, daughters_ancestor, nested);
+    }
+  }
+
+  inline bool BaseRadioGen::FindPlacementBounds(const TGeoNode* node,
+                                                TGeoHMatrix const& matrix,
+                                                std::string const& name)
+  {
+    // Depth-first search for the first placement whose node or volume is called name.
+    if (name == node->GetName() or name == node->GetVolume()->GetName()) {
+      GetWorldBounds(node, matrix, m_X0, m_X1, m_Y0, m_Y1, m_Z0, m_Z1);
+      return true;
+    }
+
+    TObjArray* daughters = node->GetNodes();
+    if (!daughters) return false;
+
+    TIter next(daughters);
+    const TGeoNode* daughter = nullptr;
+    while ((daughter = (const TGeoNode*)next())) {
+      TGeoHMatrix daughter_matrix{matrix};
+      daughter_matrix.Multiply(daughter->GetMatrix());
+      if (FindPlacementBounds(daughter, daughter_matrix, name)) return true;
+    }
+    return false;
   }
 
   inline void BaseRadioGen::CalculateActiveVolumeFromXYZ()
@@ -446,7 +493,7 @@ namespace evgen {
         if (!node) continue;
         if (node->IsOverlapping()) continue;
 
-        if (!NodeSupported(node)) continue;
+        if (!MatchesVolumeAndMaterial(node)) continue;
         nfound++;
       }
 
@@ -552,7 +599,7 @@ namespace evgen {
 
         auto node = gGeoManager->FindNode(xpos, ypos, zpos);
 
-        if (NodeSupported(node)) break;
+        if (MatchesVolumeAndMaterial(node)) break;
       }
 
       if (std::isnan(xpos) or std::isnan(ypos) or std::isnan(zpos)) {
@@ -565,27 +612,21 @@ namespace evgen {
     else {
       /// We use the list of nodes
 
-      if (m_good_nodes.empty() or m_volume_cc == 0)
+      if (m_placements.empty() or m_volume_cc == 0)
         MF_LOG_ERROR("BaseRadioGen") << "There is no node to throw events in!";
 
       double which_vol = m_random_flat.fire() * m_volume_cc;
 
-      const TGeoNode* node = nullptr;
-      size_t i = 0;
-
-      for (auto const& nd : m_good_nodes) {
-        if (which_vol < nd.second) {
-          node = nd.first;
-          break;
-        }
-        i++;
+      // First placement whose cumulative volume exceeds which_vol.
+      auto const placement = std::upper_bound(
+        m_placements.cbegin(), m_placements.cend(), which_vol, [](double vol, Placement const& pl) {
+          return vol < pl.cumulative_volume;
+        });
+      if (placement == m_placements.cend()) {
+        MF_LOG_ERROR("BaseRadioGen") << "No placement found for the sampled volume " << which_vol;
+        return false;
       }
-
-      const TGeoNode* world = gGeoManager->GetNode(0);
-      double x_min, x_max;
-      double y_min, y_max;
-      double z_min, z_max;
-      GetNodeXYZMinMax(node, world, x_min, x_max, y_min, y_max, z_min, z_max);
+      const TGeoShape* shape = placement->node->GetVolume()->GetShape();
 
       size_t n_tries = 0;
 
@@ -595,29 +636,31 @@ namespace evgen {
         double zpos = std::numeric_limits<double>::signaling_NaN();
 
         if (m_distrib_xpos)
-          xpos = m_distrib_xpos->GetRandom(x_min, x_max);
+          xpos = m_distrib_xpos->GetRandom(placement->x_min, placement->x_max);
         else
-          xpos = x_min + m_random_flat.fire() * (x_max - x_min);
+          xpos = placement->x_min + m_random_flat.fire() * (placement->x_max - placement->x_min);
 
         if (m_distrib_ypos)
-          ypos = m_distrib_ypos->GetRandom(y_min, y_max);
+          ypos = m_distrib_ypos->GetRandom(placement->y_min, placement->y_max);
         else
-          ypos = y_min + m_random_flat.fire() * (y_max - y_min);
+          ypos = placement->y_min + m_random_flat.fire() * (placement->y_max - placement->y_min);
 
         if (m_distrib_zpos)
-          zpos = m_distrib_zpos->GetRandom(z_min, z_max);
+          zpos = m_distrib_zpos->GetRandom(placement->z_min, placement->z_max);
         else
-          zpos = z_min + m_random_flat.fire() * (z_max - z_min);
+          zpos = placement->z_min + m_random_flat.fire() * (placement->z_max - placement->z_min);
 
         if (std::isnan(xpos) or std::isnan(ypos) or std::isnan(zpos)) {
           MF_LOG_ERROR("BaseRadioGen") << "Error in generation of random position!";
         }
         position.SetXYZT(xpos, ypos, zpos, time);
 
-        const TGeoNode* node_generated = gGeoManager->FindNode(xpos, ypos, zpos);
-        if (node_generated == node) return true;
-
-        if (node->GetNdaughters() and IsDaughterNode(node_generated, node)) return true;
+        // Accept the position if it is in this placement, daughters included. Node names are not
+        // unique across copies of a volume, so this is a geometric test in the placement's frame.
+        double const master[3] = {xpos, ypos, zpos};
+        double local[3];
+        placement->local_to_world.MasterToLocal(master, local);
+        if (shape->Contains(local)) return true;
       }
     }
 
@@ -634,92 +677,6 @@ namespace evgen {
       double rate = abs(m_Bq * (m_T1 - m_T0) * m_volume_cc / 1.0E9);
       return m_random_poisson.fire(activity_scale * rate);
     }
-  }
-
-  inline bool BaseRadioGen::IsDaughterNode(const TGeoNode* daughter_node,
-                                           const TGeoNode* mother_node)
-  {
-    if (mother_node == daughter_node) return true;
-
-    TObjArray* daunodes = mother_node->GetNodes();
-    if (!daunodes) return false;
-
-    TIter next(daunodes);
-    const TGeoNode* anode = 0;
-
-    while ((anode = (const TGeoNode*)next())) {
-      bool found = IsDaughterNode(daughter_node, anode);
-      if (found) return true;
-    }
-
-    return false;
-  }
-
-  inline void BaseRadioGen::FillAllNodes(const TGeoNode* curnode)
-  {
-    if (!curnode) return;
-    TObjArray* daunodes = curnode->GetNodes();
-    if (!daunodes) return;
-
-    TIter next(daunodes);
-
-    const TGeoNode* anode = 0;
-    while ((anode = (const TGeoNode*)next())) {
-      m_all_nodes.insert(anode);
-      FillAllNodes(anode);
-    }
-  }
-
-  inline bool BaseRadioGen::findNode(const TGeoNode* curnode,
-                                     std::string& tgtnname,
-                                     const TGeoNode*& targetnode)
-  /// Shamelessly stolen from here: https://cdcvs.fnal.gov/redmine/attachments/6719/calc_bbox.C
-  {
-    std::string nname = curnode->GetName();
-    std::string vname = curnode->GetVolume()->GetName();
-    if (nname == tgtnname || vname == tgtnname) {
-      targetnode = curnode;
-      return true;
-    }
-
-    TObjArray* daunodes = curnode->GetNodes();
-    if (!daunodes) return false;
-    TIter next(daunodes);
-    const TGeoNode* anode = 0;
-    while ((anode = (const TGeoNode*)next())) {
-      bool found = findNode(anode, tgtnname, targetnode);
-      if (found) return true;
-    }
-
-    return false;
-  }
-
-  inline bool BaseRadioGen::findMotherNode(const TGeoNode* cur_node,
-                                           std::string& daughter_name,
-                                           const TGeoNode*& mother_node)
-  /// Adapted from above
-  {
-    TObjArray* daunodes = cur_node->GetNodes();
-
-    if (!daunodes) return false;
-
-    TIter next(daunodes);
-
-    const TGeoNode* anode = 0;
-    bool found = 0;
-    while ((anode = (const TGeoNode*)next())) {
-      std::string nname = anode->GetName();
-      std::string vname = anode->GetVolume()->GetName();
-
-      if (nname == daughter_name || vname == daughter_name) {
-        mother_node = cur_node;
-        return true;
-      }
-      found = findMotherNode(anode, daughter_name, mother_node);
-      if (found) return true;
-    }
-
-    return found;
   }
 
   inline void BaseRadioGen::DeclareOutputHistos()
